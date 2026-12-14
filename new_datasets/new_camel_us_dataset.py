@@ -1,0 +1,96 @@
+from neuralhydrology.datasetzoo.camelsus import CamelsUS, Config, Path
+import torch
+import numpy as np
+from datetime import datetime
+
+
+class SelfCamelsUs(CamelsUS):
+    def __init__(self, y_normalize_type: str='local', *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.basin_coordinates = self.scaler["local_xarray_feature_scale"]["basin"].values.tolist()
+
+        xarray_feature_center_df = self.scaler["xarray_feature_center"].to_array(name="feature_center").to_dataframe().T.reset_index(drop=True)
+        self.x_d_center_global = torch.tensor(xarray_feature_center_df[self.cfg.dynamic_inputs].values, dtype=torch.float32)
+
+        xarray_feature_scale_df = self.scaler["xarray_feature_scale"].to_array(name="feature_scale").to_dataframe().T.reset_index(drop=True)
+        self.x_d_scale_global = torch.tensor(xarray_feature_scale_df[self.cfg.dynamic_inputs].values, dtype=torch.float32)
+
+        self.y_center_global = xarray_feature_center_df[self.cfg.target_variables].values.item()
+        self.y_scale_global = xarray_feature_scale_df[self.cfg.target_variables].values.item()
+
+        self.x_d_center_local_record = {}
+        self.x_d_scale_local_record = {}
+        self.y_center_local_record = {}
+        self.y_scale_local_record = {}
+        self.y_normalize_type = y_normalize_type
+        for basin in self.basin_coordinates:
+            local_xarray_feature_center_df = self.scaler["local_xarray_feature_center"].sel(basin=basin).to_array(name="feature_center").to_dataframe().T.iloc[1:].reset_index(drop=True)
+            x_d_center_local = local_xarray_feature_center_df[self.cfg.dynamic_inputs].values.astype(np.float32)
+            self.x_d_center_local_record[basin] = torch.from_numpy(x_d_center_local)
+            assert not torch.isnan(self.x_d_center_local_record[basin].mean())
+            local_xarray_feature_scale_df = self.scaler["local_xarray_feature_scale"].sel(basin=basin).to_array(name="feature_scale").to_dataframe().T.iloc[1:].reset_index(drop=True)
+            x_d_scale_local = local_xarray_feature_scale_df[self.cfg.dynamic_inputs].values.astype(np.float32)
+            self.x_d_scale_local_record[basin] = torch.from_numpy(x_d_scale_local)
+            assert not torch.isnan(self.x_d_scale_local_record[basin].mean())
+            y_center_local = local_xarray_feature_center_df[self.cfg.target_variables].values.astype(np.float32).item()
+            y_scale_local = local_xarray_feature_scale_df[self.cfg.target_variables].values.astype(np.float32).item()
+            if np.isnan(y_center_local):
+                self.y_center_local_record[basin] = self.y_center_global
+            else:
+                self.y_center_local_record[basin] = y_center_local
+            
+            if np.isnan(y_scale_local):
+                self.y_scale_local_record[basin] = self.y_scale_global
+            else:
+                self.y_scale_local_record[basin] = y_scale_local
+        
+    def _load_data(self):
+        # load attributes first to sanity-check those features before doing the compute expensive time series loading
+        self._load_combined_attributes()
+
+        xr = self._load_or_create_xarray_dataset()
+
+        if self.cfg.loss.lower() in ['nse', 'weightednse']:
+            # get the std of the discharge for each basin, which is needed for the (weighted) NSE loss.
+            self._calculate_per_basin_std(xr)
+
+        if self._compute_scaler:
+            # get feature-wise center and scale values for the feature normalization
+            self._setup_normalization(xr)
+
+        self.scaler["local_xarray_feature_scale"] = xr.std(dim='date', skipna=True)
+        self.scaler["local_xarray_feature_center"] = xr.mean(dim='date', skipna=True)
+
+        # normalization
+        # xr = (xr - self.scaler["xarray_feature_center"]) / self.scaler["xarray_feature_scale"]
+        self._create_lookup_table(xr)
+
+    def __getitem__(self, item):
+        basin, _ = self.lookup_table[item]
+        res = super().__getitem__(item)
+        assert basin in self.basin_coordinates
+        
+        if self.y_normalize_type == 'global':
+            res['y'] = (res['y'] - self.y_center_global) / (self.y_scale_global + 1e-8)
+        else:
+            res['y'] = (res['y'] - self.y_center_local_record[basin]) / (self.y_scale_local_record[basin] + 1e-8)
+
+        res['x_d_center_global'] = self.x_d_center_global
+        res['x_d_scale_global'] = self.x_d_scale_global
+
+        res['x_d_center_local'] = self.x_d_center_local_record[basin]
+        res['x_d_scale_local'] = self.x_d_scale_local_record[basin]
+        return res
+
+
+if __name__ == '__main__':
+    pass
+
+
+
+
+
+
+
+
+
